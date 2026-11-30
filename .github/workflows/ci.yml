@@ -31,7 +31,7 @@ jobs:
   # ---------------------------------------------------------------------------
   lint-unit:
     name: Lint • Typecheck • Unit tests • Build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
@@ -50,7 +50,7 @@ jobs:
 
   e2e-integration:
     name: Supabase • Playwright • axe • RLS • wrangler • Deno
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
 
     steps:
@@ -260,7 +260,7 @@ jobs:
   commitlint:
     name: Commitlint (Conventional Commits)
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 3
 
     steps:
