@@ -9,6 +9,10 @@
 //   4. CHECK constraint — direct UPDATE template_key to invalid value
 //      → sqlstate 23514.
 //   5. CHECK constraint — direct INSERT retry_count = -1 → 23514.
+//   6. first_receipt picker ignores never-delivered rows: a prior SMS row
+//      in status 'abandoned' / 'failed' does NOT consume the saver's
+//      first_receipt (the only template carrying the "not a bank" notice
+//      + STOP opt-out); 'sent' / 'delivered' do.
 
 import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert@1";
 import { createClient } from "jsr:@supabase/supabase-js@2";
@@ -374,4 +378,73 @@ if (env) {
       }
     },
   });
+
+  // A prior SMS that never reached the saver (abandoned: undone transaction,
+  // opt-out, anonymisation, 24h give-up, or a pre-activation backlog purge;
+  // failed: permanent provider rejection) must not consume first_receipt.
+  // 'queued' keeps counting (covered by the "second commit" test above) so a
+  // burst of offline-replayed contributions yields a single first_receipt.
+  const priorStatusCases: Array<{
+    tag: string;
+    priorStatus: "abandoned" | "failed" | "sent" | "delivered";
+    expected: "first_receipt" | "subsequent_receipt";
+  }> = [
+    { tag: "tk11", priorStatus: "abandoned", expected: "first_receipt" },
+    { tag: "tk12", priorStatus: "failed", expected: "first_receipt" },
+    { tag: "tk13", priorStatus: "sent", expected: "subsequent_receipt" },
+    { tag: "tk14", priorStatus: "delivered", expected: "subsequent_receipt" },
+  ];
+
+  for (const { tag, priorStatus, expected } of priorStatusCases) {
+    Deno.test({
+      name: `prior SMS row status='${priorStatus}' → next receipt template_key='${expected}'`,
+      ...denoOpts,
+      fn: async () => {
+        const anon = createClient(env.url, env.anonKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+        });
+        const c = await seedCollector(service, anon, tag);
+        try {
+          const userClient = createClient(env.url, env.anonKey, {
+            auth: { persistSession: false, autoRefreshToken: false },
+            global: { headers: { Authorization: `Bearer ${c.jwt}` } },
+          });
+          const { memberId, cycleId } = await seedMemberWithCycle(userClient, service, c.userId);
+
+          const { data: tx1Id, error: err1 } = await userClient.rpc("record_contribution", {
+            p_member_id: memberId,
+            p_cycle_id: cycleId,
+            p_amount: 500,
+            p_cycle_day: 1,
+          });
+          assertEquals(err1, null);
+
+          const { error: updErr } = await service
+            .from("sms_queue")
+            .update({ status: priorStatus })
+            .eq("transaction_id", tx1Id)
+            .eq("channel", "sms");
+          assertEquals(updErr, null);
+
+          const { data: tx2Id, error: err2 } = await userClient.rpc("record_contribution", {
+            p_member_id: memberId,
+            p_cycle_id: cycleId,
+            p_amount: 500,
+            p_cycle_day: 2,
+          });
+          assertEquals(err2, null);
+
+          const { data: row2 } = await service
+            .from("sms_queue")
+            .select("template_key")
+            .eq("transaction_id", tx2Id)
+            .eq("channel", "sms")
+            .single();
+          assertEquals(row2?.template_key, expected);
+        } finally {
+          await cleanup(service, c);
+        }
+      },
+    });
+  }
 }
