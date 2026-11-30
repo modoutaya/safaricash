@@ -8,6 +8,12 @@
 //      no second UPDATE (values unchanged), still one audit row.
 //   3. p_event_id = NULL (the online edit path) → updates normally, a
 //      member.updated audit row emitted.
+//   4. Vault hygiene: a changed name / phone gets a NEW secret and the
+//      previous secret is DELETED in the same transaction. The old id —
+//      still referenced by earlier audit payloads — must no longer decrypt,
+//      otherwise historical PII survives edits and even anonymise_member
+//      (which only overwrites the CURRENT secrets). Unchanged values keep
+//      their secret (no churn).
 //
 // Shares the seeding boilerplate shape of record-rpcs-idempotent.
 
@@ -96,6 +102,25 @@ async function memberUpdatedAuditCount(service: SupabaseClient, memberId: string
     .eq("entity_id", memberId)
     .eq("event_type", "member.updated");
   return count ?? -1;
+}
+
+async function secretIds(
+  service: SupabaseClient,
+  memberId: string,
+): Promise<{ name: string; phone: string }> {
+  const { data, error } = await service
+    .from("members")
+    .select("name_encrypted, phone_number_encrypted")
+    .eq("id", memberId)
+    .single();
+  if (error || !data) throw new Error(`secretIds: ${error?.message}`);
+  return { name: data.name_encrypted, phone: data.phone_number_encrypted };
+}
+
+async function decrypt(service: SupabaseClient, secretId: string): Promise<string | null> {
+  const { data, error } = await service.rpc("vault_decrypt", { secret_id: secretId });
+  assertEquals(error, null);
+  return data as string | null;
 }
 
 const env = envOrSkip();
@@ -225,6 +250,104 @@ if (env) {
         assertEquals(row?.daily_amount, 750);
         assertEquals(row?.last_event_id, null);
         assertEquals(await memberUpdatedAuditCount(service, memberId), 1);
+      } finally {
+        await cleanup(service, c);
+      }
+    },
+  });
+
+  Deno.test({
+    name: "update_member — name change deletes the previous name secret (old audit pointer no longer decrypts)",
+    ...denoOpts,
+    fn: async () => {
+      const c = await seedCollector(service, anon, "upd4");
+      try {
+        const user = userClientFor(env, c.jwt);
+        const memberId = await seedMember(user);
+        const before = await secretIds(service, memberId);
+
+        const { data: created } = await service
+          .from("audit_log")
+          .select("payload")
+          .eq("entity_id", memberId)
+          .eq("event_type", "member.created")
+          .single();
+        assertEquals(created?.payload?.name_encrypted, before.name);
+
+        const { error } = await user.rpc("update_member", {
+          p_id: memberId,
+          p_name: "Nouveau Nom",
+          p_phone_number: "+221770000222",
+          p_daily_amount: 500,
+        });
+        assertEquals(error, null);
+
+        const after = await secretIds(service, memberId);
+        assert(after.name !== before.name, "a changed name must get a new secret id");
+        assertEquals(await decrypt(service, after.name), "Nouveau Nom");
+        assertEquals(await decrypt(service, before.name), null);
+        // Phone unchanged → same secret, still readable.
+        assertEquals(after.phone, before.phone);
+        assertEquals(await decrypt(service, after.phone), "+221770000222");
+      } finally {
+        await cleanup(service, c);
+      }
+    },
+  });
+
+  Deno.test({
+    name: "update_member — phone change deletes the previous phone secret",
+    ...denoOpts,
+    fn: async () => {
+      const c = await seedCollector(service, anon, "upd5");
+      try {
+        const user = userClientFor(env, c.jwt);
+        const memberId = await seedMember(user);
+        const before = await secretIds(service, memberId);
+
+        const { error } = await user.rpc("update_member", {
+          p_id: memberId,
+          p_name: "Update Member Test",
+          p_phone_number: "+221770000333",
+          p_daily_amount: 500,
+        });
+        assertEquals(error, null);
+
+        const after = await secretIds(service, memberId);
+        assert(after.phone !== before.phone, "a changed phone must get a new secret id");
+        assertEquals(await decrypt(service, after.phone), "+221770000333");
+        assertEquals(await decrypt(service, before.phone), null);
+        // Name unchanged → same secret, still readable.
+        assertEquals(after.name, before.name);
+        assertEquals(await decrypt(service, after.name), "Update Member Test");
+      } finally {
+        await cleanup(service, c);
+      }
+    },
+  });
+
+  Deno.test({
+    name: "update_member — unchanged name + phone keep their secrets (no churn)",
+    ...denoOpts,
+    fn: async () => {
+      const c = await seedCollector(service, anon, "upd6");
+      try {
+        const user = userClientFor(env, c.jwt);
+        const memberId = await seedMember(user);
+        const before = await secretIds(service, memberId);
+
+        const { error } = await user.rpc("update_member", {
+          p_id: memberId,
+          p_name: "Update Member Test",
+          p_phone_number: "+221770000222",
+          p_daily_amount: 900,
+        });
+        assertEquals(error, null);
+
+        const after = await secretIds(service, memberId);
+        assertEquals(after, before);
+        assertEquals(await decrypt(service, after.name), "Update Member Test");
+        assertEquals(await decrypt(service, after.phone), "+221770000222");
       } finally {
         await cleanup(service, c);
       }
